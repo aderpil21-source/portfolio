@@ -25,7 +25,8 @@ const PUBLIC_URL=(process.env.PUBLIC_BASE_URL||'https://denis-kats-portfolio-cha
 const configured=!!(TOKEN&&/^\d{5,20}$/.test(OWNER));
 const webhookSecret=configured?crypto.createHmac('sha256',TOKEN).update('portfolio-chat-webhook-v1').digest('hex'):null;
 const CHOICES=new Set(['Таргетированная реклама','Сайты и лендинги','AI-боты и ассистенты','Автоматизация заявок','CRM, API и интеграции','SEO и сопровождение','AI-видео и креативы','Образовательные проекты','Другая задача']);
-const sessions=new Map(),telegramMessages=new Map(),ipBuckets=new Map(),invalidPollBuckets=new Map(),saveQueues=new Map();
+const sessions=new Map(),telegramMessages=new Map(),ipBuckets=new Map(),invalidPollBuckets=new Map(),saveQueues=new Map(),pendingVisitorMessages=new Set();
+let pendingStarts=0;
 let storageLoaded=!storageEnabled&&!storageRequired,loading=null;
 async function storageCall(action,fields={}){
  if(!storageEnabled)return null;
@@ -41,7 +42,7 @@ async function restoreChats(){
  for(const record of items){
   if(!record||typeof record.id!=='string'||typeof record.keyHash!=='string'||!Array.isArray(record.messages)||!Array.isArray(record.botMessages)||!Number.isFinite(record.updated))continue;
   if(Date.now()-record.updated>48*3600*1000)continue;
-  const s={...record,botMessages:new Set(record.botMessages.filter(Number.isInteger))};
+  const s={...record,botMessages:new Set(record.botMessages.filter(Number.isInteger)),visitorCount:visitorCount(record)};
   sessions.set(s.id,s);
   for(const messageId of s.botMessages)telegramMessages.set(messageId,s.id);
  }
@@ -127,6 +128,12 @@ function readBody(req,max=6500){
 function timingMatch(a,b){
  const ba=Buffer.from(String(a||'')),bb=Buffer.from(String(b||''));
  return ba.length===bb.length&&crypto.timingSafeEqual(ba,bb);
+}
+function visitorCount(record){
+ // Legacy snapshots did not retain the lifetime count. Keep the known lower bound;
+ // newly saved counts no longer reset when the visible transcript is trimmed.
+ const retained=record.messages.filter(m=>m.by==='visitor').length;
+ return Number.isSafeInteger(record.visitorCount)&&record.visitorCount>=retained&&record.visitorCount<=record.seq?record.visitorCount:retained;
 }
 function validSession(d){
  if(!d||typeof d!=='object'||Array.isArray(d))return null;
@@ -304,9 +311,12 @@ async function handle(req,res){
    if(!verified){sendJSON(res,403,{ok:false,error:'Проверка безопасности не пройдена. Обновите проверку и повторите.'});return}
   }
   clearExpired();
-  if(sessions.size>=550){sendJSON(res,503,{ok:false,error:'Приём сообщений временно ограничен. Используйте Telegram.'});return}
+  if(sessions.size+pendingStarts>=550){sendJSON(res,503,{ok:false,error:'Приём сообщений временно ограничен. Используйте Telegram.'});return}
   const id=crypto.randomUUID(),secret=crypto.randomBytes(24).toString('hex');
-  const s={id,keyHash:crypto.createHash('sha256').update(secret).digest('hex'),name,contact,category,messages:[{seq:1,by:'visitor',text:message,at:Date.now()}],seq:1,updated:Date.now(),botMessages:new Set()};
+  const s={id,keyHash:crypto.createHash('sha256').update(secret).digest('hex'),name,contact,category,messages:[{seq:1,by:'visitor',text:message,at:Date.now()}],seq:1,updated:Date.now(),botMessages:new Set(),visitorCount:1};
+  // Reserve capacity before the asynchronous Telegram call.
+  pendingStarts++;
+  try{
   // Never acknowledge successful delivery before Telegram confirms it.
   try{await notify(s,message,'new')}catch{
    sendJSON(res,502,{ok:false,error:'Telegram не принял сообщение. Попробуйте ещё раз или перейдите в личный чат.'});return;
@@ -314,6 +324,7 @@ async function handle(req,res){
   sessions.set(id,s);
   try{await saveSession(s)}catch(e){console.error('New chat persistence failed',e.message);sendJSON(res,503,{ok:false,error:'Не удалось сохранить диалог. Попробуйте позже.'});return}
   sendJSON(res,200,{ok:true,sessionId:id,sessionKey:secret,expiresInHours:48});
+  }finally{pendingStarts--}
   return;
  }
  if(path==='/api/chat/poll'){
@@ -327,13 +338,18 @@ async function handle(req,res){
   if(tooMany(req)){sendJSON(res,429,{ok:false,error:'Пожалуйста, отправляйте сообщения реже.'});return}
   const s=validSession(data),text=clean(data.text,1500);
   if(!s||!text||text.length<2){sendJSON(res,400,{ok:false,error:'Нет активного чата или текста сообщения.'});return}
-  if(s.messages.filter(m=>m.by==='visitor').length>=20){sendJSON(res,429,{ok:false,error:'Достигнут лимит сообщений. Продолжите переписку в Telegram.'});return}
+  if(visitorCount(s)>=20){sendJSON(res,429,{ok:false,error:'Достигнут лимит сообщений. Продолжите переписку в Telegram.'});return}
+  if(pendingVisitorMessages.has(s.id)){sendJSON(res,429,{ok:false,error:'Предыдущее сообщение ещё отправляется. Попробуйте позже.'});return}
+  pendingVisitorMessages.add(s.id);
+  try{
   try{await notify(s,text,'followup')}catch{sendJSON(res,502,{ok:false,error:'Сообщение не доставлено. Попробуйте снова.'});return}
+  s.visitorCount=visitorCount(s)+1;
   s.seq++;s.updated=Date.now();
   s.messages.push({seq:s.seq,by:'visitor',text,at:Date.now()});
   if(s.messages.length>50)s.messages.shift();
   try{await saveSession(s)}catch(e){console.error('Visitor message persistence failed',e.message);sendJSON(res,503,{ok:false,error:'Сообщение не удалось сохранить. Попробуйте позже.'});return}
   sendJSON(res,200,{ok:true,seq:s.seq});
+  }finally{pendingVisitorMessages.delete(s.id)}
   return;
  }
  sendJSON(res,404,{ok:false,error:'Неизвестный метод'});
